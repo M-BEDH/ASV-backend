@@ -3,6 +3,8 @@
 namespace App\Controller\Api;
 
 use App\Constant\RoleConstants;
+use App\Entity\Animal;
+use App\Entity\Clinic;
 use App\Entity\Owner;
 use App\Entity\User;
 use App\Repository\OwnerRepository;
@@ -101,7 +103,7 @@ final class OwnerApiController extends AbstractController
     }
 
     #[OA\Post(
-        summary: 'Crée un propriétaire (ou le rattache s\'il existe déjà par email). Jamais rattaché si la clinique créatrice est un refuge/association',
+        summary: 'Crée un propriétaire (ou le rattache s\'il existe déjà par email, y compris en cas de doublon dans le même établissement) et, en clinique, son premier animal',
         tags: ['Owners'],
         requestBody: new OA\RequestBody(
             required: true,
@@ -111,30 +113,39 @@ final class OwnerApiController extends AbstractController
                 new OA\Property(property: 'email', type: 'string', format: 'email'),
                 new OA\Property(property: 'adresse', type: 'string', nullable: true),
                 new OA\Property(property: 'telephone', type: 'string', nullable: true),
+                new OA\Property(property: 'animal', type: 'object', nullable: true, description: 'Ignoré en refuge/association (pas de propriétaire dans ce contexte)', properties: [
+                    new OA\Property(property: 'nom', type: 'string'),
+                    new OA\Property(property: 'espece', type: 'string'),
+                    new OA\Property(property: 'race', type: 'string', nullable: true),
+                    new OA\Property(property: 'dateNaissance', type: 'string', format: 'date', nullable: true),
+                    new OA\Property(property: 'remarques', type: 'string', nullable: true),
+                ]),
             ])
         ),
         responses: [
             new OA\Response(
                 response: 200,
-                description: 'Propriétaire déjà existant, rattaché à la clinique le cas échéant',
+                description: 'Propriétaire déjà existant (même établissement ou non), rattaché à la clinique et complété de l\'animal le cas échéant',
                 content: new OA\JsonContent(properties: [
                     new OA\Property(property: 'id', type: 'string', format: 'uuid'),
                     new OA\Property(property: 'nom', type: 'string'),
                     new OA\Property(property: 'prenom', type: 'string'),
                     new OA\Property(property: 'clinicIds', type: 'array', items: new OA\Items(type: 'string', format: 'uuid')),
+                    new OA\Property(property: 'animal', type: 'object', nullable: true),
                 ])
             ),
             new OA\Response(
                 response: 201,
-                description: 'Nouveau propriétaire créé',
+                description: 'Nouveau propriétaire créé, avec son animal le cas échéant',
                 content: new OA\JsonContent(properties: [
                     new OA\Property(property: 'id', type: 'string', format: 'uuid'),
                     new OA\Property(property: 'nom', type: 'string'),
                     new OA\Property(property: 'prenom', type: 'string'),
                     new OA\Property(property: 'clinicIds', type: 'array', items: new OA\Items(type: 'string', format: 'uuid')),
+                    new OA\Property(property: 'animal', type: 'object', nullable: true),
                 ])
             ),
-            new OA\Response(response: 400, description: 'Champs manquants/invalides, ou doublon email dans le même établissement'),
+            new OA\Response(response: 400, description: 'Champs manquants/invalides (propriétaire ou animal imbriqué)'),
             new OA\Response(response: 403, description: 'Accès refusé (client ou bénévole)'),
         ]
     )]
@@ -152,7 +163,7 @@ final class OwnerApiController extends AbstractController
 
         $data = json_decode($request->getContent(), true);
 
-        if ($error = $validator->validateOwnerCreate($data, $me->getClinic())) {
+        if ($error = $validator->validateOwnerCreate($data)) {
             return $this->json(['error' => $error], 400);
         }
 
@@ -171,7 +182,15 @@ final class OwnerApiController extends AbstractController
             $clinic = null;
         }
 
-        // Si un Owner avec cet email existe déjà ET a déjà une vraie clinique → on ajoute juste la nouvelle clinique.
+        // Animal imbriqué (nouveau parcours "propriétaire + 1er animal") : n'a de sens qu'en vraie clinique,
+        // ignoré silencieusement en refuge/association où un Owner n'est jamais rattaché à la structure.
+        $animalData = ($clinic !== null) ? ($data['animal'] ?? null) : null;
+        if ($animalData !== null && $error = $validator->validateOwnerCreateAnimal($animalData)) {
+            return $this->json(['error' => $error], 400);
+        }
+
+        // Si un Owner avec cet email existe déjà ET a déjà une vraie clinique → on ajoute juste la nouvelle clinique
+        // (y compris si c'est la même, ce qui remplace l'ancien refus de doublon par un rattachement de l'animal).
         // Sinon (email inconnu, ou trouvé mais simple trace d'adoption en refuge sans clinique) → nouvel Owner,
         // pour ne jamais faire hériter une clinique du passif d'un refuge.
         $existing = $ownerRepo->findOneBy(['email' => $data['email']]);
@@ -198,8 +217,19 @@ final class OwnerApiController extends AbstractController
                 $linkedUser->addClinic($clinic);
             }
 
+            $animal = null;
+            if ($animalData !== null) {
+                $animal = $this->buildOwnerAnimal($animalData, $existing, $clinic, $me);
+                $em->persist($animal);
+            }
+
             $em->flush();
-            return $this->json($serializer->serializeOwner($existing), 200);
+
+            $response = $serializer->serializeOwner($existing);
+            if ($animal) {
+                $response['animal'] = $serializer->serializeAnimal($animal);
+            }
+            return $this->json($response, 200);
         }
 
         // Nouvel Owner
@@ -239,7 +269,36 @@ final class OwnerApiController extends AbstractController
             $em->flush();
         }
 
-        return $this->json($serializer->serializeOwner($owner), 201);
+        $animal = null;
+        if ($animalData !== null) {
+            $animal = $this->buildOwnerAnimal($animalData, $owner, $clinic, $me);
+            $em->persist($animal);
+            $em->flush();
+        }
+
+        $response = $serializer->serializeOwner($owner);
+        if ($animal) {
+            $response['animal'] = $serializer->serializeAnimal($animal);
+        }
+        return $this->json($response, 201);
+    }
+
+    // Construit (sans flush) l'animal imbriqué dans la création d'un propriétaire — $clinic est garantie
+    // non-null par l'appelant (bloc animal ignoré en amont si $clinic est null, cf. create())
+    private function buildOwnerAnimal(array $data, Owner $owner, Clinic $clinic, User $me): Animal
+    {
+        $animal = new Animal();
+        $animal->setNom($data['nom']);
+        $animal->setEspece($data['espece']);
+        $animal->setRace($data['race'] ?? null);
+        $animal->setRemarques($data['remarques'] ?? null);
+        $animal->setCreatedBy($me);
+        $animal->setClinic($clinic);
+        $animal->setProprietaire($owner);
+        if (!empty($data['dateNaissance'])) {
+            $animal->setDateNaissance(new \DateTime($data['dateNaissance']));
+        }
+        return $animal;
     }
 
     private function canAccess(Owner $owner): bool

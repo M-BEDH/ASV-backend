@@ -2,7 +2,6 @@
 
 namespace App\Service;
 
-use App\Entity\Clinic;
 use App\Entity\Owner;
 use App\Repository\OwnerRepository;
 
@@ -40,15 +39,23 @@ class ApiValidator
 
     // ─── Owner ────────────────────────────────────────────────────────────────
 
-    public function validateOwnerCreate(array $data, ?Clinic $clinic): ?string
+    // Un email déjà présent dans l'établissement n'est plus un blocage : OwnerApiController::create()
+    // rattache automatiquement le nouvel animal au propriétaire déjà trouvé plutôt que de refuser.
+    public function validateOwnerCreate(array $data): ?string
     {
         if (empty($data['nom']) || empty($data['prenom']) || empty($data['email'])) {
             return 'Les champs nom, prenom et email sont obligatoires.';
         }
         if ($error = $this->validateEmail($data['email'])) return $error;
         if (!empty($data['telephone']) && ($error = $this->validatePhone($data['telephone']))) return $error;
-        if ($clinic && $this->ownerRepo->findOneByEmailAndClinic($data['email'], $clinic)) {
-            return 'Un propriétaire avec cet email existe déjà dans cet établissement.';
+        return null;
+    }
+
+    // Bloc animal optionnel imbriqué dans la création d'un propriétaire (clinique uniquement)
+    public function validateOwnerCreateAnimal(array $animal): ?string
+    {
+        if (empty($animal['nom']) || empty($animal['espece'])) {
+            return "Les champs nom et espece de l'animal sont obligatoires.";
         }
         return null;
     }

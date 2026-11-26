@@ -28,17 +28,4 @@ class OwnerRepository extends AbstractClinicRepository
             ->getQuery()
             ->getResult();
     }
-
-    public function findOneByEmailAndClinic(string $email, Clinic $clinic): ?Owner
-    {
-        return $this->createQueryBuilder('o')
-            ->innerJoin('o.clinics', 'c')
-            ->andWhere('o.email = :email')
-            ->andWhere('c.id = :clinicId')
-            ->setParameter('email', $email)
-            ->setParameter('clinicId', $clinic->getId())
-            ->setMaxResults(1)
-            ->getQuery()
-            ->getOneOrNullResult();
-    }
 }
